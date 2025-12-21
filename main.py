@@ -1,135 +1,114 @@
-import mariadb
-from fastapi import FastAPI
 import os
-from dotenv import load_dotenv
 import traceback
+from typing import List, Dict, Optional
+
+from fastapi import FastAPI, HTTPException
+from dotenv import load_dotenv
+
+import mariadb
 
 load_dotenv()
 
-app = FastAPI()
+app = FastAPI(title="Products API")
 
-DB_HOST = "127.0.0.1"
-DB_PORT = 3306
-DB_USER = "root"
-DB_PASSWORD = ""
-DB_DATABASE = "demo"
+DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
+DB_PORT = int(os.getenv("DB_PORT", 3306))
+DB_USER = os.getenv("DB_USER", "root")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+DB_NAME = os.getenv("DB_DATABASE", "demo")
 
+# Try to connect to MariaDB. If it fails, connection will be None and endpoints
+# will return empty lists (useful for local dev when DB isn't running).
+connection: Optional[mariadb.Connection] = None
 try:
     connection = mariadb.connect(
         host=DB_HOST,
         port=DB_PORT,
         user=DB_USER,
         password=DB_PASSWORD,
-        database=DB_DATABASE,
+        database=DB_NAME,
     )
-    print("Database connection successful!")
-except mariadb.Error as e:
-    print(f"Database connection error: {e}")
+    print("[main] Database connection successful")
+except Exception as e:
+    print(f"[main] Database connection error: {e}")
     connection = None
 
-google_api_key = os.getenv("GOOGLE_API_KEY")
-vector_store = None
 
-if google_api_key and google_api_key.startswith("AIza"):
-    try:
-        from langchain_google_genai import GoogleGenerativeAIEmbeddings
-        from langchain_mariadb import MariaDBStore
-        
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/embedding-001",
-            google_api_key=google_api_key
-        )
-        
-        vector_store = MariaDBStore(
-            embeddings=embeddings,
-            embedding_length=768,
-            datasource=f"mariadb+mariadbconnector://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_DATABASE}"
-        )
-        print("Google AI Embeddings and Vector Store loaded!")
-        
-    except Exception as e:
-        print(f"Google AI/LangChain error: {e}")
-        print(f"Error details: {traceback.format_exc()}")
-        vector_store = None
-else:
-    print("Google API key not found - Vector search disabled")
-
-@app.get("/products")
-def get_all_products():
+@app.get("/products", response_model=List[Dict])
+def get_products():
+    """Return all products (id, name). Returns empty list if DB not available."""
     if not connection:
-        return {"error": "No database connection"}
-    
+        # DB not available — return empty list so frontend shows friendly message
+        return []
+
     try:
-        cursor = connection.cursor()
-        cursor.execute("SELECT id, name FROM products;")
-        products = cursor.fetchall()
-        
-        # Sadece id ve name döndür - daha basit
-        return [{"id": id, "name": name} for id, name in products]
-        
+        cur = connection.cursor()
+        cur.execute("SELECT id, name FROM products;")
+        rows = cur.fetchall()
+        return [{"id": r[0], "name": r[1]} for r in rows]
     except Exception as e:
-        print(f"Error in /products: {e}")
-        print(f"Error details: {traceback.format_exc()}")
-        return {"error": f"Database error: {str(e)}"}
+        print(f"[main] /products error: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail="Database error")
+
+
+@app.get("/products/text-search", response_model=List[Dict])
+def text_search(query: str):
+    """Simple LIKE-based search on product name. Returns empty list if DB not available."""
+    if not connection:
+        return []
+
+    try:
+        cur = connection.cursor()
+        # Use parameterized query for safety; mariadb connector uses %s placeholders
+        cur.execute(
+            "SELECT id, name FROM products WHERE name LIKE %s LIMIT 50;",
+            (f"%{query}%",),
+        )
+        rows = cur.fetchall()
+        return [{"id": r[0], "name": r[1]} for r in rows]
+    except Exception as e:
+        print(f"[main] /products/text-search error: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail="Search error")
+
 
 @app.get("/products/debug")
 def debug_products():
-    """Basit debug endpoint"""
-    if not connection:
-        return {"error": "No database connection"}
-    
-    try:
-        cursor = connection.cursor()
-        
-        # Tablo var mı kontrol et
-        cursor.execute("SHOW TABLES LIKE 'products';")
-        table_exists = cursor.fetchone()
-        
-        if not table_exists:
-            return {"error": "Products table does not exist"}
-        
-        # Sadece ilk 5 kaydı getir
-        cursor.execute("SELECT id, name FROM products LIMIT 5;")
-        sample_products = cursor.fetchall()
-        
-        return {
-            "table_exists": True,
-            "sample_products": [{"id": id, "name": name} for id, name in sample_products]
-        }
-        
-    except Exception as e:
-        print(f"Error in /products/debug: {e}")
-        return {"error": f"Debug error: {str(e)}"}
+    """Debug endpoint: returns DB connection status and a small sample if available."""
+    info = {
+        "db_host": DB_HOST,
+        "db_port": DB_PORT,
+        "db_name": DB_NAME,
+        "connected": bool(connection),
+    }
 
-@app.get("/products/text-search")
-def text_search(query: str):
     if not connection:
-        return {"error": "No database connection"}
-    
+        info["message"] = "Database not connected. Start MariaDB or update env vars."
+        return info
+
     try:
-        cursor = connection.cursor()
-        
-        # Önce basit LIKE search yapalım
-        cursor.execute(
-            "SELECT id, name FROM products WHERE name LIKE ? LIMIT 10;", 
-            (f"%{query}%",)
-        )
-        results = cursor.fetchall()
-        return [{"id": id, "name": name} for id, name in results]
-        
+        cur = connection.cursor()
+        # Check table existence depending on MariaDB
+        cur.execute("SHOW TABLES LIKE 'products';")
+        exists = cur.fetchone() is not None
+        info["products_table_exists"] = exists
+        if exists:
+            cur.execute("SELECT COUNT(1) FROM products;")
+            count = cur.fetchone()[0]
+            info["product_count"] = int(count)
+            cur.execute("SELECT id, name FROM products LIMIT 5;")
+            sample = cur.fetchall()
+            info["sample_products"] = [{"id": r[0], "name": r[1]} for r in sample]
+        return info
     except Exception as e:
-        print(f"Error in text-search: {e}")
-        return {"error": f"Search error: {str(e)}"}
+        print(f"[main] /products/debug error: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail="Debug error")
+
 
 @app.get("/")
-def read_root():
+def health():
     return {
-        "database": "connected" if connection else "disconnected", 
-        "vector_store": "enabled" if vector_store else "disabled",
-        "message": "FastAPI Products API running!",
-        "debug_endpoints": [
-            "/products/debug",
-            "/products",
-            "/products/text-search?query=your_search"
-        ]
+        "status": "ok",
+        "database_connected": bool(connection),
     }
+# Text search endpoint (LIKE based)
+from fastapi import FastAPI, HTTPException, Depends

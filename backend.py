@@ -2,7 +2,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import APIKeyHeader
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_mariadb import MariaDBStore
@@ -24,10 +24,7 @@ DEMO_API_KEY = os.getenv("DEMO_API_KEY", "demo-key-123")
 api_key_header = APIKeyHeader(name="X-API-Key")
 
 # Logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(levelname)s: %(message)s",
-)
+logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 # API key verification
@@ -82,56 +79,60 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# Simple product ingestion
-def run_product_ingestion(connection, vector_store):
+# Get all products
+@app.get("/products")
+def get_products():
+    if not app.state.connection:
+        raise HTTPException(status_code=500, detail="Database not available")
+    
     try:
-        cursor = connection.cursor()
-        
-        # Get all products
+        cursor = app.state.connection.cursor()
         cursor.execute("SELECT id, name FROM products;")
         products = cursor.fetchall()
-        
-        # Prepare texts for embedding
-        texts = [f"Product: {name} (ID: {id})" for id, name in products]
-        metadatas = [{"id": id, "name": name} for id, name in products]
-        
-        # Add to vector store
-        vector_store.add_texts(texts=texts, metadatas=metadatas)
-        
-        log.info(f"Successfully ingested {len(products)} products")
-        return len(products)
-        
+        return [{"id": id, "name": name} for id, name in products]
     except Exception as e:
-        log.error(f"Ingestion error: {e}")
-        return 0
+        raise HTTPException(status_code=500, detail=f"Database error: {e}")
 
-# Ingest products endpoint
+# Text search endpoint (LIKE based)
+@app.get("/products/text-search")
+def text_search(query: str):
+    if not app.state.connection:
+        raise HTTPException(status_code=500, detail="Database not available")
+    
+    try:
+        cursor = app.state.connection.cursor()
+        cursor.execute(
+            "SELECT id, name FROM products WHERE name LIKE ? LIMIT 10;", 
+            (f"%{query}%",)
+        )
+        results = cursor.fetchall()
+        return [{"id": id, "name": name} for id, name in results]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Search error: {e}")
+
+# Product ingestion endpoint
 @app.post("/ingest-products")
-def ingest_products(
-    background_tasks: BackgroundTasks, 
-    _: str = Depends(verify_api_key)
-):
+def ingest_products(_: str = Depends(verify_api_key)):
     if not app.state.vector_store:
         raise HTTPException(status_code=500, detail="Vector store not available")
     
-    background_tasks.add_task(
-        run_product_ingestion, 
-        app.state.connection, 
-        app.state.vector_store
-    )
+    try:
+        cursor = app.state.connection.cursor()
+        cursor.execute("SELECT id, name FROM products;")
+        products = cursor.fetchall()
+        
+        texts = [f"Product: {name} (ID: {id})" for id, name in products]
+        metadatas = [{"id": id, "name": name} for id, name in products]
+        
+        app.state.vector_store.add_texts(texts=texts, metadatas=metadatas)
+        
+        return {"message": f"Successfully ingested {len(products)} products"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Ingestion error: {e}")
 
-    return {
-        "status": "started",
-        "message": "Product ingestion running in background"
-    }
-
-# Search products endpoint
+# AI semantic search endpoint
 @app.get("/search-products")
-def search_products(
-    search_query: str, 
-    k: int = 10, 
-    _: str = Depends(verify_api_key)
-):
+def search_products(search_query: str, k: int = 10, _: str = Depends(verify_api_key)):
     if not app.state.vector_store:
         raise HTTPException(status_code=500, detail="Vector store not available")
     
@@ -148,20 +149,6 @@ def search_products(
         return {"results": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Search error: {e}")
-
-# Simple search without API key (for testing)
-@app.get("/products")
-def get_products():
-    if not app.state.connection:
-        raise HTTPException(status_code=500, detail="Database not available")
-    
-    try:
-        cursor = app.state.connection.cursor()
-        cursor.execute("SELECT id, name FROM products LIMIT 50;")
-        products = cursor.fetchall()
-        return [{"id": id, "name": name} for id, name in products]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
 
 # Health check
 @app.get("/")
